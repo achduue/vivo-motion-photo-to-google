@@ -1,151 +1,180 @@
 #!/usr/bin/env python3
-"""单文件动图规范化：去掉追加视频末尾的 vivo uuid box，并整理 XMP。
+"""Clean single-file motion photos that were rewritten by vivo.
 
-原片只读，输出独立目录。
+vivo's gallery can re-save a standard Motion Photo and append its own ``uuid``
+box to the embedded clip, which makes Google Photos fail. This script removes
+that box, trims anything after the valid MP4 boxes and updates the
+``MotionPhoto`` length in the XMP packet. Pixels and EXIF are untouched.
+
+Usage:
+    python3 mpj_single.py SRC_DIR OUT_DIR --list FILES.txt [--limit N] [--dry-run]
 """
-import os, re, sys, struct, argparse
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import struct
+import sys
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import mpj
 
-NS = mpj.NS
-
-
-def find_video_start(path, size, xmp_len_sum):
-    return size - xmp_len_sum
+import mpj  # noqa: E402  (local module)
 
 
-VALID = {b'ftyp', b'moov', b'mdat', b'free', b'wide', b'styp', b'sidx',
-         b'meta', b'uuid', b'skip', b'pdin', b'emsg', b'udta'}
-
-
-def parse_boxes(fh, start, size):
-    boxes = []; pos = start
-    while pos + 8 <= size:
-        fh.seek(pos); h = fh.read(16)
-        if len(h) < 8:
-            break
-        s = int.from_bytes(h[:4], 'big'); t = h[4:8]
-        if t not in VALID:
-            break
-        if s == 1:
-            if len(h) < 16:
-                break
-            s = int.from_bytes(h[8:16], 'big')
-        if s < 8 or pos + s > size:
-            break
-        boxes.append((pos, s, t)); pos += s
-    return boxes, pos
-
-
-def build_packet(pkt, vlen):
+def parse_items(packet: bytes):
+    """Return [(semantic, length)] from a Container:Directory packet."""
     import xml.etree.ElementTree as ET
-    for p, u in list(NS.items()) + list(mpj.EX.items()):
-        ET.register_namespace(p, u)
-    txt = pkt.decode('utf-8', 'replace')
-    root = ET.fromstring(txt[txt.find('<'):])
-    rdf = root.find('rdf:RDF', NS)
-    desc = rdf.find('rdf:Description', NS)
-    G = NS['GCamera']
-    desc.set('{%s}MotionPhoto' % G, '1')
-    desc.set('{%s}MotionPhotoVersion' % G, '1')
-    if desc.get('{%s}MotionPhotoPresentationTimestampUs' % G) is None:
-        desc.set('{%s}MotionPhotoPresentationTimestampUs' % G, '0')
-    for it in root.iter('{%s}Item' % NS['Container']):
-        if it.get('{%s}Semantic' % NS['Item']) == 'MotionPhoto':
-            it.set('{%s}Length' % NS['Item'], str(vlen))
-            if it.get('{%s}Padding' % NS['Item']) not in (None, '0'):
-                it.attrib.pop('{%s}Padding' % NS['Item'])
-    out = ET.tostring(root, encoding='unicode')
-    out = re.sub(r'^<\?xml[^>]*\?>', '', out)
-    return ('<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>' + out +
-            '<?xpacket end="w"?>').encode('utf-8')
 
-
-def process(src, out, dry=False):
-    size = os.path.getsize(src)
-    fh = open(src, 'rb')
-    head = fh.read(131072)
-    xs, xe = mpj.find_xmp(head)
-    if xs is None:
-        fh.close(); raise ValueError('无 XMP')
-    pkt = head[xs + 4 + len(mpj.XMP_HDR):xe]
+    text = packet.decode("utf-8", "replace")
+    root = ET.fromstring(text[text.find("<"):])
     items = []
+    for item in root.iter("{%s}Item" % mpj.NS["Container"]):
+        semantic = item.get("{%s}Semantic" % mpj.NS["Item"])
+        length = item.get("{%s}Length" % mpj.NS["Item"])
+        items.append((semantic, int(length) if length and length.isdigit() else 0))
+    return items
+
+
+def build_packet(packet: bytes, video_len: int) -> bytes:
     import xml.etree.ElementTree as ET
-    txt = pkt.decode('utf-8', 'replace')
-    root = ET.fromstring(txt[txt.find('<'):])
-    for it in root.iter('{%s}Item' % NS['Container']):
-        s = it.get('{%s}Semantic' % NS['Item']); l = it.get('{%s}Length' % NS['Item'])
-        items.append((s, int(l) if l and l.isdigit() else 0))
-    vlen = next(l for s, l in items if s == 'MotionPhoto')
-    vstart = size - vlen
-    boxes, end = parse_boxes(fh, vstart, size)
-    if not boxes:
-        fh.close(); raise ValueError('视频区结构异常')
-    video_end = boxes[-1][0] + boxes[-1][1]
-    off, bsz, typ = boxes[-1]
-    fh.seek(off); payload = fh.read(min(bsz, 4096))
-    stripped = False
-    if typ == b'uuid' and (b'cameralbum' in payload or b'vivo{' in payload):
-        video_end = off
-        stripped = True
-    vlen = video_end - vstart
-    newpkt = build_packet(pkt, vlen)
-    app1 = (b'\xff\xe1' + struct.pack('>H', len(newpkt) + 2 + len(mpj.XMP_HDR)) +
-            mpj.XMP_HDR + newpkt)
-    if len(app1) > 65535:
-        fh.close(); raise ValueError('XMP 过大')
-    if dry:
-        fh.close(); return stripped, off, vstart
-    fh.seek(xe)
-    tail = fh.read(vstart - xe)
-    fh.seek(vstart)
-    video = fh.read(vlen)
-    fh.close()
-    with open(out, 'wb') as w:
-        w.write(head[:xs]); w.write(app1); w.write(tail); w.write(video)
+
+    for prefix, uri in list(mpj.NS.items()) + list(mpj.EXTRA_NS.items()):
+        ET.register_namespace(prefix, uri)
+    text = packet.decode("utf-8", "replace")
+    root = ET.fromstring(text[text.find("<"):])
+    rdf = root.find("rdf:RDF", mpj.NS)
+    desc = rdf.find("rdf:Description", mpj.NS)
+
+    camera = mpj.NS["GCamera"]
+    desc.set("{%s}MotionPhoto" % camera, "1")
+    desc.set("{%s}MotionPhotoVersion" % camera, "1")
+    if desc.get("{%s}MotionPhotoPresentationTimestampUs" % camera) is None:
+        desc.set("{%s}MotionPhotoPresentationTimestampUs" % camera, "0")
+    for item in root.iter("{%s}Item" % mpj.NS["Container"]):
+        if item.get("{%s}Semantic" % mpj.NS["Item"]) == "MotionPhoto":
+            item.set("{%s}Length" % mpj.NS["Item"], str(video_len))
+
+    body = ET.tostring(root, encoding="unicode")
+    body = re.sub(r"^<\?xml[^>]*\?>", "", body)
+    packet = ('<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>'
+              + body + '<?xpacket end="w"?>')
+    return packet.encode("utf-8")
+
+
+def mp4_boxes(handle, start: int, size: int):
+    """Return the leading run of valid top-level MP4 boxes."""
+    boxes, pos = [], start
+    while pos + 8 <= size:
+        handle.seek(pos)
+        header = handle.read(16)
+        if len(header) < 8:
+            break
+        length = int.from_bytes(header[:4], "big")
+        kind = header[4:8]
+        if kind not in mpj.MP4_BOXES:
+            break
+        if length == 1:
+            if len(header) < 16:
+                break
+            length = int.from_bytes(header[8:16], "big")
+        if length < 8 or pos + length > size:
+            break
+        boxes.append((pos, length, kind))
+        pos += length
+    return boxes
+
+
+def process(src: str, out: str, dry: bool = False):
+    size = os.path.getsize(src)
+    handle = open(src, "rb")
     try:
-        os.utime(out, (os.path.getatime(src), os.path.getmtime(src)))
+        head = handle.read(131072)
+        xmp_start, xmp_end = mpj.find_xmp(head)
+        if xmp_start is None:
+            raise ValueError("no XMP packet")
+        packet = head[xmp_start + 4 + len(mpj.XMP_HEADER):xmp_end]
+        items = parse_items(packet)
+        video_len = next(length for semantic, length in items if semantic == "MotionPhoto")
+        video_start = size - video_len
+
+        boxes = mp4_boxes(handle, video_start, size)
+        if not boxes:
+            raise ValueError("cannot parse the appended clip")
+        video_end = boxes[-1][0] + boxes[-1][1]
+        offset, length, kind = boxes[-1]
+        handle.seek(offset)
+        payload = handle.read(min(length, 4096))
+        if kind == b"uuid" and (b"cameralbum" in payload or b"vivo{" in payload):
+            video_end = offset
+        video_len = video_end - video_start
+
+        new_packet = build_packet(packet, video_len)
+        app1 = (b"\xff\xe1" + struct.pack(">H", len(new_packet) + 2 + len(mpj.XMP_HEADER))
+                + mpj.XMP_HEADER + new_packet)
+        if len(app1) > 65535:
+            raise ValueError("XMP packet too large")
+        if dry:
+            return
+
+        handle.seek(xmp_end)
+        middle = handle.read(video_start - xmp_end)
+        handle.seek(video_start)
+        video = handle.read(video_len)
+    finally:
+        handle.close()
+
+    with open(out, "wb") as target:
+        target.write(head[:xmp_start])
+        target.write(app1)
+        target.write(middle)
+        target.write(video)
+
+    try:
+        os.utime(out, (os.stat(src).st_atime, os.stat(src).st_mtime))
     except OSError:
         pass
-    return stripped
 
 
-def main_dry(names, indir):
-    bad = []
-    for f in names:
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("src", help="directory with single-file motion photos")
+    parser.add_argument("out", help="output directory")
+    parser.add_argument("--list", required=True, help="file with one basename per line")
+    parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--dry-run", action="store_true",
+                        help="only report files that cannot be processed")
+    args = parser.parse_args()
+
+    with open(args.list, encoding="utf-8") as handle:
+        names = [line.strip() for line in handle if line.strip()]
+
+    if args.dry_run:
+        broken = []
+        for name in names:
+            try:
+                process(os.path.join(args.src, name), "", dry=True)
+            except Exception as exc:  # noqa: BLE001
+                broken.append((name, str(exc)[:60]))
+        print(f"dry run: {len(broken)} problem(s) out of {len(names)}")
+        for name, reason in broken[:20]:
+            print(f"  {name}: {reason}")
+        return
+
+    os.makedirs(args.out, exist_ok=True)
+    done, skipped = 0, 0
+    for name in names:
+        target = os.path.join(args.out, name)
+        if os.path.exists(target):
+            skipped += 1
+            continue
         try:
-            process(os.path.join(indir, f), '', dry=True)
-        except Exception as e:
-            bad.append((f, str(e)[:50]))
-    print('dry-run 异常', len(bad))
-    for b in bad[:20]:
-        print(' ', b)
+            process(os.path.join(args.src, name), target)
+            done += 1
+        except Exception as exc:  # noqa: BLE001
+            print(f"FAIL {name}: {str(exc)[:100]}", flush=True)
+    print(f"done: ok={done} skipped={skipped}")
 
 
-if __name__ == '__main__':
-    ap = argparse.ArgumentParser()
-    ap.add_argument('indir'); ap.add_argument('outdir')
-    ap.add_argument('--list', required=True)
-    ap.add_argument('--limit', type=int, default=0)
-    ap.add_argument('--dry-run', action='store_true')
-    a = ap.parse_args()
-    os.makedirs(a.outdir, exist_ok=True)
-    names = [l.strip() for l in open(a.list) if l.strip()]
-    if a.dry_run:
-        main_dry(names, a.indir); raise SystemExit
-    ok = skip = 0; errs = {}
-    for i, f in enumerate(names, 1):
-        src = os.path.join(a.indir, f); out = os.path.join(a.outdir, f)
-        if os.path.exists(out):
-            skip += 1; continue
-        try:
-            process(src, out); ok += 1
-        except Exception as e:
-            errs[str(e)[:40]] = errs.get(str(e)[:40], 0) + 1
-        if i % 200 == 0:
-            print(f'进度 {i}/{len(names)} ok={ok}', flush=True)
-        if a.limit and ok >= a.limit:
-            break
-    print(f'完成 ok={ok} skip={skip}')
-    for k, v in errs.items():
-        print(f'  跳过 {v}: {k}')
+if __name__ == "__main__":
+    main()

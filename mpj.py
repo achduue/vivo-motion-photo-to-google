@@ -1,248 +1,306 @@
 #!/usr/bin/env python3
-"""vivo 动态照片（JPEG+MP4 成对）→ 谷歌 Motion Photo 1.0 单文件。
+"""Merge vivo/iQOO dual-file live photos into Android Motion Photos.
 
-原片只读，输出写独立目录。
-- 缺 XMP 时新建；有 XMP 时在原包上扩展
-- 按 JPEG 物理布局定位主图/增益图（含中间填充字节）
-- 丢弃 JPEG 尾部 vivo 私有块、MP4 尾部 vivo uuid box
+This is the self-contained path: no external tools, no third-party packages.
+It writes a plain Motion Photo container (``Primary + [GainMap] + MotionPhoto``).
+
+Pairing, layout parsing and validation are described in ``docs/format-notes.md``.
+
+Usage:
+    python3 mpj.py SRC_DIR OUT_DIR [--list FILE] [--limit N]
+
+The source directory is only read; output files that already exist are skipped,
+so the command is safe to re-run.
 """
-import os, re, struct, argparse
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import struct
+import sys
 
 NS = {
-    'x': 'adobe:ns:meta/',
-    'rdf': 'http://www.w3.org/1999/02/22-rdf-syntax-ns#',
-    'GCamera': 'http://ns.google.com/photos/1.0/camera/',
-    'Container': 'http://ns.google.com/photos/1.0/container/',
-    'Item': 'http://ns.google.com/photos/1.0/container/item/',
+    "x": "adobe:ns:meta/",
+    "rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
+    "GCamera": "http://ns.google.com/photos/1.0/camera/",
+    "Container": "http://ns.google.com/photos/1.0/container/",
+    "Item": "http://ns.google.com/photos/1.0/container/item/",
 }
-XMP_HDR = b'http://ns.adobe.com/xap/1.0/\x00'
-ID_RE = re.compile(rb'"com\.android\.camera\.livephoto"\s*:\s*"([0-9a-f]+)"')
+EXTRA_NS = {
+    "hdrgm": "http://ns.adobe.com/hdr-gain-map/1.0/",
+    "OpCamera": "http://ns.oplus.com/photos/1.0/camera/",
+    "VCamera": "http://ns.vivo.com/photos/1.0/camera/",
+    "crs": "http://ns.adobe.com/camera-raw-settings/1.0/",
+    "aux": "http://ns.adobe.com/exif/1.0/aux/",
+}
+XMP_HEADER = b"http://ns.adobe.com/xap/1.0/\x00"
+LIVEPHOTO_ID = re.compile(rb'"com\.android\.camera\.livephoto"\s*:\s*"([0-9a-f]+)"')
+VENDOR_TAIL = (b"streamdata", b"DEGS", b"\x00\x00\x01", b"vivo{", b"cameralbum")
+MP4_BOXES = {b"ftyp", b"moov", b"mdat", b"free", b"wide", b"styp", b"sidx",
+             b"meta", b"uuid", b"skip", b"pdin", b"emsg", b"udta"}
 
 
-def _walk(d, start=0):
-    segs, i, n = [], start + 2, len(d)
-    while i + 3 < n:
-        if d[i] != 0xFF:
-            i += 1
+# --------------------------------------------------------------------------- JPEG
+
+def jpeg_segments(data: bytes, start: int = 0):
+    """Return (segments, sos_offset) for the JPEG beginning at ``start``."""
+    segments, pos, end = [], start + 2, len(data)
+    while pos + 3 < end:
+        if data[pos] != 0xFF:
+            pos += 1
             continue
-        m = d[i + 1]
-        if m == 0xD9:
-            return segs, -1, -1
-        if m == 0xDA:
-            L = struct.unpack('>H', d[i + 2:i + 4])[0]
-            return segs, i, i + 2 + L
-        if m == 0x01 or 0xD0 <= m <= 0xD7:
-            i += 2
+        marker = data[pos + 1]
+        if marker in (0xD9, 0xDA):
+            if marker == 0xDA:
+                length = struct.unpack(">H", data[pos + 2:pos + 4])[0]
+                segments.append((pos, pos + 2 + length, marker))
+                return segments, pos
+            return segments, -1
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:
+            pos += 2
             continue
-        L = struct.unpack('>H', d[i + 2:i + 4])[0]
-        if L < 2:
+        length = struct.unpack(">H", data[pos + 2:pos + 4])[0]
+        if length < 2:
             break
-        segs.append((i, i + 2 + L, m))
-        i += 2 + L
-    return segs, -1, -1
+        segments.append((pos, pos + 2 + length, marker))
+        pos += 2 + length
+    return segments, -1
 
 
-def jpeg_len_at(d, start):
-    if d[start:start + 2] != b'\xff\xd8':
+def jpeg_length_at(data: bytes, start: int) -> int:
+    """Length of the JPEG that starts at ``start`` (up to and including EOI)."""
+    if data[start:start + 2] != b"\xff\xd8":
         return 0
-    segs, sos, _ = _walk(d, start)
+    segments, sos = jpeg_segments(data, start)
     if sos < 0:
         return 0
-    j = sos + 2 + struct.unpack('>H', d[sos + 2:sos + 4])[0] - 2
-    n = len(d)
-    while j + 1 < n:
-        if d[j] == 0xFF:
-            b = d[j + 1]
-            if b == 0xD9:
-                return j + 2 - start
-            if b == 0x00 or 0xD0 <= b <= 0xD7:
-                j += 2
+    pos = sos + 2 + struct.unpack(">H", data[sos + 2:sos + 4])[0] - 2
+    end = len(data)
+    while pos + 1 < end:
+        if data[pos] == 0xFF:
+            marker = data[pos + 1]
+            if marker == 0xD9:
+                return pos + 2 - start
+            if marker == 0x00 or 0xD0 <= marker <= 0xD7:
+                pos += 2
                 continue
-            j += 1
+            pos += 1
             continue
-        j += 1
+        pos += 1
     return 0
 
 
-def find_xmp(d):
-    segs, _, _ = _walk(d, 0)
-    for s, e, m in segs:
-        if m == 0xE1 and d[s + 4:s + 4 + len(XMP_HDR)] == XMP_HDR:
-            return s, e
+def find_xmp(data: bytes):
+    """Return (segment_start, segment_end) of the XMP APP1, or (None, None)."""
+    segments, _ = jpeg_segments(data)
+    for start, end, marker in segments:
+        if marker == 0xE1 and data[start + 4:start + 4 + len(XMP_HEADER)] == XMP_HEADER:
+            return start, end
     return None, None
 
 
-def find_exif_end(d):
-    segs, _, _ = _walk(d, 0)
-    for s, e, m in segs:
-        if m == 0xE1 and d[s + 4:s + 10] == b'Exif\x00\x00':
-            return e
+# --------------------------------------------------------------------------- XMP
+
+def build_packet(existing: bytes | None, gain_map_len: int, video_len: int,
+                 padding: int) -> bytes:
+    """Build the Motion Photo XMP packet, extending ``existing`` when given."""
+    import xml.etree.ElementTree as ET
+
+    for prefix, uri in list(NS.items()) + list(EXTRA_NS.items()):
+        ET.register_namespace(prefix, uri)
+
+    if existing is not None:
+        text = existing.decode("utf-8", "replace")
+        root = ET.fromstring(text[text.find("<"):])
+        rdf = root.find("rdf:RDF", NS)
+        desc = rdf.find("rdf:Description", NS)
+        if desc is None:
+            desc = ET.SubElement(rdf, "{%s}Description" % NS["rdf"])
+        desc.set("{%s}about" % NS["rdf"], "")
+    else:
+        root = ET.Element("{%s}xmpmeta" % NS["x"])
+        rdf = ET.SubElement(root, "{%s}RDF" % NS["rdf"])
+        desc = ET.SubElement(rdf, "{%s}Description" % NS["rdf"])
+        desc.set("{%s}about" % NS["rdf"], "")
+
+    camera = NS["GCamera"]
+    desc.set("{%s}MotionPhoto" % camera, "1")
+    desc.set("{%s}MotionPhotoVersion" % camera, "1")
+    desc.set("{%s}MotionPhotoPresentationTimestampUs" % camera, "0")
+
+    old_dir = desc.find("Container:Directory", NS)
+    if old_dir is not None:
+        desc.remove(old_dir)
+    directory = ET.SubElement(desc, "{%s}Directory" % NS["Container"])
+    seq = ET.SubElement(directory, "{%s}Seq" % NS["rdf"])
+
+    def add_item(mime: str, semantic: str, length: int, pad: int | None = None):
+        li = ET.SubElement(seq, "{%s}li" % NS["rdf"])
+        li.set("{%s}parseType" % NS["rdf"], "Resource")
+        item = ET.SubElement(li, "{%s}Item" % NS["Container"])
+        item.set("{%s}Mime" % NS["Item"], mime)
+        item.set("{%s}Semantic" % NS["Item"], semantic)
+        item.set("{%s}Length" % NS["Item"], str(length))
+        if pad:
+            item.set("{%s}Padding" % NS["Item"], str(pad))
+
+    add_item("image/jpeg", "Primary", 0, padding)
+    if gain_map_len:
+        add_item("image/jpeg", "GainMap", gain_map_len)
+    add_item("video/mp4", "MotionPhoto", video_len)
+
+    body = ET.tostring(root, encoding="unicode")
+    body = re.sub(r"^<\?xml[^>]*\?>", "", body)
+    packet = ('<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>'
+              + body + '<?xpacket end="w"?>')
+    return packet.encode("utf-8")
+
+
+# --------------------------------------------------------------------------- MP4
+
+def clean_clip(data: bytes) -> bytes:
+    """Drop a trailing vendor ``uuid`` box from an MP4 clip."""
+    end = len(data)
+    boxes, pos = [], 0
+    while pos + 8 <= end:
+        size = int.from_bytes(data[pos:pos + 4], "big")
+        kind = data[pos + 4:pos + 8]
+        if size == 1:
+            size = int.from_bytes(data[pos + 8:pos + 16], "big")
+        if size < 8 or pos + size > end:
+            break
+        boxes.append((pos, size, kind))
+        pos += size
+    if pos != end:
+        raise ValueError("unexpected trailing bytes in the clip")
+    offset, size, kind = boxes[-1]
+    payload = data[offset:offset + size]
+    if kind == b"uuid" and (b"cameralbum" in payload or b"vivo{" in payload):
+        return data[:offset]
+    return data
+
+
+# ----------------------------------------------------------------------- convert
+
+def livephoto_id(path: str) -> str | None:
+    with open(path, "rb") as handle:
+        handle.seek(max(0, os.path.getsize(path) - 8192))
+        found = LIVEPHOTO_ID.findall(handle.read())
+    return found[-1].decode() if found else None
+
+
+def convert(jpg_path: str, mp4_path: str, out_path: str) -> None:
+    photo_id, clip_id = livephoto_id(jpg_path), livephoto_id(mp4_path)
+    if photo_id and clip_id:
+        if photo_id != clip_id:
+            raise ValueError("live photo ids differ")
+    else:
+        tail = open(mp4_path, "rb").read()[-8192:]
+        if b"vivo{" not in tail and b"cameralbum" not in tail:
+            raise ValueError("no live photo id")
+
+    jpeg = open(jpg_path, "rb").read()
+    clip = open(mp4_path, "rb").read()
+
+    primary_len = jpeg_length_at(jpeg, 0)
+    if primary_len <= 0:
+        raise ValueError("cannot parse the primary image")
+
+    gain_start = None
+    for offset in range(0, 33):
+        if jpeg[primary_len + offset:primary_len + offset + 2] == b"\xff\xd8":
+            gain_start = primary_len + offset
+            break
+    padding = (gain_start - primary_len) if gain_start else 0
+    gain_len = jpeg_length_at(jpeg, gain_start) if gain_start else 0
+    content_end = (gain_start + gain_len) if gain_start else primary_len
+
+    xmp_start, xmp_end = find_xmp(jpeg)
+    junk = len(jpeg) - content_end
+    if junk < 0:
+        raise ValueError("inconsistent layout")
+    if junk > 8192 and not jpeg[content_end:].startswith(VENDOR_TAIL):
+        raise ValueError(f"suspicious trailing data: {junk} bytes")
+
+    video = clean_clip(clip)
+    packet = build_packet(jpeg[xmp_start + 4 + len(XMP_HEADER):xmp_end]
+                          if xmp_start is not None else None,
+                          gain_len, len(video), padding)
+    if len(packet) + 2 + len(XMP_HEADER) > 65535:
+        raise ValueError("XMP packet too large")
+
+    app1 = (b"\xff\xe1" + struct.pack(">H", len(packet) + 2 + len(XMP_HEADER))
+            + XMP_HEADER + packet)
+    if xmp_start is not None:
+        merged = jpeg[:xmp_start] + app1 + jpeg[xmp_end:content_end] + video
+    else:
+        insert = _exif_end(jpeg)
+        merged = jpeg[:insert] + app1 + jpeg[insert:content_end] + video
+
+    with open(out_path, "wb") as handle:
+        handle.write(merged)
+
+
+def _exif_end(jpeg: bytes) -> int:
+    """Offset right after the Exif APP1, or 2 when there is none."""
+    segments, _ = jpeg_segments(jpeg)
+    for start, end, marker in segments:
+        if marker == 0xE1 and jpeg[start + 4:start + 10] == b"Exif\x00\x00":
+            return end
     return 2
 
 
-def parse_items(packet):
-    import xml.etree.ElementTree as ET
-    txt = packet.decode('utf-8', 'replace')
-    root = ET.fromstring(txt[txt.find('<'):])
-    out = []
-    for it in root.iter('{%s}Item' % NS['Container']):
-        out.append((it.get('{%s}Mime' % NS['Item']),
-                    it.get('{%s}Semantic' % NS['Item'])))
-    return out
+def pairs(src: str) -> list[tuple[str, str]]:
+    names = sorted(name for name in os.listdir(src) if name.lower().endswith(".jpg"))
+    result = []
+    for name in names:
+        stem = os.path.splitext(name)[0]
+        clip = os.path.join(src, stem + ".mp4")
+        jpeg = os.path.join(src, name)
+        if os.path.exists(clip):
+            result.append((jpeg, clip))
+    return result
 
 
-EX = {'hdrgm': 'http://ns.adobe.com/hdr-gain-map/1.0/',
-      'OpCamera': 'http://ns.oplus.com/photos/1.0/camera/',
-      'VCamera': 'http://ns.vivo.com/photos/1.0/camera/',
-      'crs': 'http://ns.adobe.com/camera-raw-settings/1.0/',
-      'aux': 'http://ns.adobe.com/exif/1.0/aux/'}
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("src", help="directory containing live photo pairs")
+    parser.add_argument("out", help="output directory")
+    parser.add_argument("--list", default="", help="only process names listed in this file")
+    parser.add_argument("--limit", type=int, default=0, help="stop after N files")
+    args = parser.parse_args()
 
+    os.makedirs(args.out, exist_ok=True)
+    wanted = None
+    if args.list:
+        with open(args.list, encoding="utf-8") as handle:
+            wanted = {line.strip() for line in handle if line.strip()}
 
-def build_packet(old, gmap_len, video_len, padding):
-    import xml.etree.ElementTree as ET
-    for p, u in list(NS.items()) + list(EX.items()):
-        ET.register_namespace(p, u)
-    if old is not None:
-        txt = old.decode('utf-8', 'replace')
-        root = ET.fromstring(txt[txt.find('<'):])
-        rdf = root.find('rdf:RDF', NS)
-        desc = rdf.find('rdf:Description', NS)
-        if desc is None:
-            desc = ET.SubElement(rdf, '{%s}Description' % NS['rdf'])
-        desc.set('{%s}about' % NS['rdf'], '')
-    else:
-        root = ET.Element('{%s}xmpmeta' % NS['x'])
-        rdf = ET.SubElement(root, '{%s}RDF' % NS['rdf'])
-        desc = ET.SubElement(rdf, '{%s}Description' % NS['rdf'])
-        desc.set('{%s}about' % NS['rdf'], '')
-    G = NS['GCamera']
-    desc.set('{%s}MotionPhoto' % G, '1')
-    desc.set('{%s}MotionPhotoVersion' % G, '1')
-    desc.set('{%s}MotionPhotoPresentationTimestampUs' % G, '0')
-    old_dir = desc.find('Container:Directory', NS)
-    if old_dir is not None:
-        desc.remove(old_dir)
-    d = ET.SubElement(desc, '{%s}Directory' % NS['Container'])
-    seq = ET.SubElement(d, '{%s}Seq' % NS['rdf'])
-
-    def item(mime, sem, length, padding=None):
-        li = ET.SubElement(seq, '{%s}li' % NS['rdf'])
-        li.set('{%s}parseType' % NS['rdf'], 'Resource')
-        el = ET.SubElement(li, '{%s}Item' % NS['Container'])
-        el.set('{%s}Mime' % NS['Item'], mime)
-        el.set('{%s}Semantic' % NS['Item'], sem)
-        el.set('{%s}Length' % NS['Item'], str(length))
-        if padding:
-            el.set('{%s}Padding' % NS['Item'], str(padding))
-
-    item('image/jpeg', 'Primary', 0, padding)
-    if gmap_len:
-        item('image/jpeg', 'GainMap', gmap_len)
-    item('video/mp4', 'MotionPhoto', video_len)
-    out = ET.tostring(root, encoding='unicode')
-    out = re.sub(r'^<\?xml[^>]*\?>', '', out)
-    return ('<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>' + out +
-            '<?xpacket end="w"?>').encode('utf-8')
-
-
-def clean_mp4(d):
-    n = len(d); boxes = []; i = 0
-    while i + 8 <= n:
-        s = int.from_bytes(d[i:i + 4], 'big'); t = d[i + 4:i + 8]
-        if s == 1:
-            s = int.from_bytes(d[i + 8:i + 16], 'big')
-        if s < 8 or i + s > n:
-            break
-        boxes.append((i, s, t)); i += s
-    if i != n:
-        raise ValueError('mp4 结构异常')
-    off, sz, t = boxes[-1]
-    if t == b'uuid' and (b'cameralbum!' in d[off:off + sz] or b'vivo{' in d[off:off + sz]):
-        return d[:off]
-    return d
-
-
-def livephoto_id(path):
-    d = open(path, 'rb').read()
-    got = ID_RE.findall(d[-8192:])
-    return got[-1].decode() if got else None
-
-
-def convert(jpg_path, mp4_path, out_path):
-    a, b = livephoto_id(jpg_path), livephoto_id(mp4_path)
-    if a and b:
-        if a != b:
-            raise ValueError('livephoto ID 不一致')
-    else:
-        # 照片被编辑/另存后可能丢尾巴：视频侧仍带 vivo 私有标记才认
-        tail = open(mp4_path, 'rb').read()[-8192:]
-        if not (b'vivo{' in tail or b'cameralbum' in tail):
-            raise ValueError('无 livephoto ID（不是动图对）')
-    jpg = open(jpg_path, 'rb').read()
-    mp4 = open(mp4_path, 'rb').read()
-    plen = jpeg_len_at(jpg, 0)
-    if plen <= 0:
-        raise ValueError('主图解析失败')
-    gstart = None
-    for k in range(0, 33):
-        if jpg[plen + k:plen + k + 2] == b'\xff\xd8':
-            gstart = plen + k
-            break
-    gap = (gstart - plen) if gstart else 0
-    gmap = jpeg_len_at(jpg, gstart) if gstart else 0
-    content_end = (gstart + gmap) if gstart else plen
-    xs, xe = find_xmp(jpg)
-    junk = len(jpg) - content_end
-    if junk < 0:
-        raise ValueError('布局异常')
-    VENDOR = (b'streamdata', b'DEGS', b'\x00\x00\x01', b'vivo{', b'cameralbum')
-    if junk > 8192 and not jpg[content_end:].startswith(VENDOR):
-        raise ValueError(f'尾部异常 {junk}B')
-    video = clean_mp4(mp4)
-    packet = build_packet(jpg[xs + 4 + len(XMP_HDR):xe] if xs else None,
-                          gmap, len(video), gap)
-    if len(packet) + 2 + len(XMP_HDR) > 65535:
-        raise ValueError('XMP 过大')
-    app1 = (b'\xff\xe1' + struct.pack('>H', len(packet) + 2 + len(XMP_HDR)) +
-            XMP_HDR + packet)
-    if xs is not None:
-        merged = jpg[:xs] + app1 + jpg[xe:content_end] + video
-    else:
-        pos = find_exif_end(jpg)
-        merged = jpg[:pos] + app1 + jpg[pos:content_end] + video
-    with open(out_path, 'wb') as f:
-        f.write(merged)
-    return merged
-
-
-if __name__ == '__main__':
-    ap = argparse.ArgumentParser()
-    ap.add_argument('indir'); ap.add_argument('outdir')
-    ap.add_argument('--list', default='')
-    a = ap.parse_args()
-    os.makedirs(a.outdir, exist_ok=True)
-    names = sorted(f for f in os.listdir(a.indir) if f.lower().endswith('.jpg'))
-    pairs = [f for f in names
-             if os.path.exists(os.path.join(a.indir, os.path.splitext(f)[0] + '.mp4'))]
-    if a.list:
-        want = set(x.strip() for x in open(a.list) if x.strip())
-        pairs = [f for f in pairs if f in want]
-    from collections import Counter
-    reasons = Counter()
-    ok = skip = 0
-    for j in pairs:
-        out = os.path.join(a.outdir, j)
-        if os.path.exists(out):
-            skip += 1
+    done = skipped = 0
+    errors: dict[str, int] = {}
+    for jpeg, clip in pairs(args.src):
+        if wanted is not None and os.path.basename(jpeg) not in wanted:
+            continue
+        target = os.path.join(args.out, os.path.basename(jpeg))
+        if os.path.exists(target):
+            skipped += 1
             continue
         try:
-            convert(os.path.join(a.indir, j),
-                    os.path.join(a.indir, os.path.splitext(j)[0] + '.mp4'), out)
-            ok += 1
-        except Exception as e:
-            reasons[str(e)[:40]] += 1
-        if (ok + sum(reasons.values())) % 200 == 0:
-            print(f'进度 {ok+sum(reasons.values())}/{len(pairs)} ok={ok}', flush=True)
-    print(f'完成 ok={ok} skip={skip}')
-    for k, v in reasons.most_common():
-        print(f'  跳过 {v}: {k}')
+            convert(jpeg, clip, target)
+            done += 1
+        except Exception as exc:  # noqa: BLE001 - reported per file
+            key = str(exc)[:60]
+            errors[key] = errors.get(key, 0) + 1
+        if (done + sum(errors.values())) % 200 == 0:
+            print(f"{done + sum(errors.values())} files, ok={done}", flush=True)
+        if args.limit and done + sum(errors.values()) >= args.limit:
+            break
+
+    print(f"done: ok={done} skipped={skipped}")
+    for reason, count in errors.items():
+        print(f"  skipped {count}: {reason}")
+
+
+if __name__ == "__main__":
+    main()

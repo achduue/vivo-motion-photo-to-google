@@ -1,119 +1,151 @@
-# vivo 动态照片 → Google 相册可用的 Motion Photo
+# vivo-motion-photo-to-google
 
-把 vivo / iQOO 相册里的「动态照片」（同名 `IMG_xxx.jpg` + `IMG_xxx.mp4` 双文件）批量转成**单文件动态照片**，目标是传到 Google 相册后长按能动、不转圈。
+Convert **vivo / iQOO dual-file live photos** (`IMG_xxx.jpg` + `IMG_xxx.mp4`) into
+**single-file Android Motion Photos** that Google Photos can play.
 
-本项目是实际处理两千多个文件后整理的踩坑记录 + 可复用脚本，**不包含任何照片数据**。
+The scripts are format-level tools: they read a directory, pair JPEG/MP4 files by
+vivo's private capture id, strip vendor-private trailers, and write a standard
+Motion Photo container. Nothing is re-encoded.
+
+```
+IMG_20251026_143752.jpg  ┐
+IMG_20251026_143752.mp4  ┴──►  MVIMG_20251026_143752.jpg   (still + 2–3 s clip)
+```
 
 ---
 
-## 背景：vivo 的动态照片是怎么存的
+## Why this exists
 
-vivo / iQOO 拍「动态照片」时，落盘是两个独立文件：
+vivo cameras store a live photo as **two sibling files** with no standard link
+between them. The only thing that ties the pair together is a private id inside a
+JSON blob appended to both files:
 
 ```
-IMG_20251026_143752.jpg      ← 主图（可能带 Ultra HDR 增益图）
-IMG_20251026_143752.mp4      ← 约 2–3 秒的片段
+"com.android.camera.livephoto": "<id>"
 ```
 
-两者之间**没有标准元数据**，只有各自身尾一段 vivo 私有 JSON 里的同一个 ID：
+Consequences:
 
-```json
-{"com.android.camera.livephoto":"1761460672561c63859200000000", ...}
-```
+* upload the JPEG alone → Google Photos shows a still image;
+* append the MP4 naively → Google Photos often shows a spinner forever;
+* delete the MP4 → the motion is gone.
 
-所以：直接把 jpg 传到 Google 相册 → 只有静态图；把 mp4 删掉 → 动态丢失；
-自己把 mp4 拼到 jpg 后面 → 很可能 Google 相册一直转圈（见下）。
+The Android Motion Photo format is a **single file**: a JPEG with a short video
+appended and `Container:Directory` XMP describing the layout. This project builds
+that container from vivo pairs.
 
-## 踩过的坑
+## Format pitfalls
 
-| # | 坑 | 后果 | 处理 |
+| # | Pitfall | Effect | Handling |
 |---|---|---|---|
-| 1 | JPEG 尾部有 vivo 私有 `streamdata` / `DEGS` 块 | 视频定位算错 | 丢弃 |
-| 2 | MP4 尾部有 `uuid` box，内含 `cameralbum` / `vivoMediaExtInfo` / JSON | **Google 相册转圈**，vivo 相册能播 | 整块剥掉 |
-| 3 | 大量成对文件**根本没有标准 XMP**（实测 2056 对里 1467 对） | 直接跳过会漏转 | 自己生成 XMP |
-| 4 | Ultra HDR：主图 EOI 后紧跟增益图 JPEG（中间可能有 0–32 字节填充） | 视频起点算错，文件损坏 | 按物理布局解析 |
-| 5 | 只写 Google 容器 XMP（`MotionPhoto=1` + `Container:Directory`） | Google 相册仍可能转圈 | 见「推荐做法」 |
-| 6 | 缩放/编辑过的照片丢了尾部 ID | 配不上对 | 回退「同名 + 视频侧带 vivo 标记」 |
+| 1 | JPEG carries a vendor `streamdata` / `DEGS` block after the image data | video offset is miscalculated | drop it |
+| 2 | MP4 ends with a vendor `uuid` box (`cameralbum`, `vivoMediaExtInfo`, JSON) | **Google Photos spins**, vivo gallery still plays | strip the box |
+| 3 | many pairs have **no standard XMP at all** | parsers skip the file | generate the packet |
+| 4 | Ultra HDR: a gain-map JPEG follows the primary image (0–32 bytes of padding in between) | wrong video offset, corrupt file | parse the physical layout |
+| 5 | container XMP alone is not always enough | Google Photos may still spin | use the Samsung-style trailer (below) |
+| 6 | edited/saved copies lose the id | pair cannot be matched | fall back to same stem + vendor marker on the clip |
 
-## 推荐做法（实测 Google 相册可播放）
+## Recommended pipeline
 
-按 [PetrVys/MotionPhoto2](https://github.com/PetrVys/MotionPhoto2)（约 320★）的输出结构生成：
+Files written in the layout produced by
+[MotionPhoto2](https://github.com/PetrVys/MotionPhoto2) are recognised by Google
+Photos:
 
-- XMP：`GCamera:MotionPhoto=1`、`MotionPhotoVersion=1`、`MotionPhotoPresentationTimestampUs=-1`
-- `Container:Directory`：`Primary(image/jpeg, Length=0, Padding=24)` + `MotionPhoto(video/mp4, Length=…)`
-- 文件尾追加三星 `SEFH`（mpv3）尾结构 —— Google 相册认这个组合
-- 追加的视频先剥掉 vivo 的尾部 `uuid` box
+* `GCamera:MotionPhoto=1`, `GCamera:MotionPhotoVersion=1`,
+  `GCamera:MotionPhotoPresentationTimestampUs=-1`
+* `Container:Directory` = `Primary(image/jpeg, Length=0, Padding=24)` +
+  `MotionPhoto(video/mp4, Length=…)`
+* a Samsung `SEFH` (`mpv3`) trailer at EOF
+* the appended clip has vivo's `uuid` box removed first
 
-脚本：`mux_v2_motionphoto2.py`
+### Install
 
 ```bash
-pip install lxml PyExifTool pillow      # 另需系统里有 exiftool
+python3 -m pip install lxml PyExifTool pillow   # plus exiftool on PATH
 git clone https://github.com/PetrVys/MotionPhoto2.git
+```
+
+### Run
+
+```bash
 export MOTIONPHOTO2_DIR=$PWD/MotionPhoto2
-python3 mux_v2_motionphoto2.py --src /sdcard/DCIM/Camera --out ./out
+python3 mux_v2_motionphoto2.py --src /path/to/DCIM/Camera --out ./out
 ```
 
-## 其它两个脚本
+Options: `--limit N` for a trial run, `--motionphoto2 DIR` instead of the env var.
+Existing output files are skipped, so the command is resumable.
 
-### `mpj.py` —— 纯 Google 规范（不依赖外部项目）
+## Self-contained merger
 
-配对 → 解析 JPEG 物理布局（主图 / 填充 / 增益图）→ 剥 MP4 尾 → 重写
-`Container:Directory = Primary + [GainMap] + MotionPhoto` → 拼接。
-
-适合本地播放器 / Immich 等按规范读取的场景；在部分设备上 Google 相册仍会转圈。
+`mpj.py` needs nothing but the standard library and writes a plain Android Motion
+Photo container (`Primary + [GainMap] + MotionPhoto`, no Samsung trailer):
 
 ```bash
-python3 mpj.py /sdcard/DCIM/Camera ./out
+python3 mpj.py /path/to/DCIM/Camera ./out
 ```
 
-### `mpj_single.py` —— 已经是单文件动图，但被 vivo 污染
+Use it for local players or libraries that parse the Google container directly;
+some devices' Google Photos build still refuses these files.
 
-vivo 相册保存/转换过的单文件动图，MP4 末尾会多一个 `cameralbum` uuid box，
-Google 相册同样打不开。这个脚本剥掉它并同步修正 XMP 里的视频长度。
+## Cleaning already-merged files
+
+`mpj_single.py` handles single-file motion photos that were later rewritten by
+vivo (for example saved from the vivo gallery): it drops the appended `uuid` box
+and fixes the `MotionPhoto` length in XMP.
 
 ```bash
-python3 mpj_single.py /sdcard/DCIM/Camera ./out --list list.txt
+python3 mpj_single.py /path/to/dir ./out --list files.txt
 ```
 
-## 校验
+## Output naming
 
-三个脚本都只读源目录。转换后建议检查：
+Motion Photo writers are advised to put `MP` in the filename; Pixel uses
+`MVIMG_YYYYMMDD_HHMMSS.jpg`. All scripts derive the name from EXIF
+`DateTimeOriginal` and add `_1`, `_2` on same-second collisions.
 
-1. **容器长度**：`主图长度 + 填充 + 增益图 + 视频 == 文件大小`
-2. **视频位置**：在 `文件大小 - XMP 里的视频长度` 处应读到 MP4 的 `ftyp`
-3. **尾部**：不应再出现 `cameralbum` / `vivo{`；MotionPhoto2 版应以 `SEFT` 结尾
-4. **可播放**：抽出视频交给 `ffprobe` 能读出时长
+## Validation
 
-## 命名
+All scripts only read the source directory. After a run, check:
 
-Google 的规范建议文件名含 `MP`，Pixel 实际使用：
+1. `primary_length + padding + gain_map + video_length == file_size`;
+2. at `file_size - video_length` the bytes start with an MP4 `ftyp` box;
+3. the tail no longer contains `cameralbum` / `vivo{`; MotionPhoto2 output ends
+   with `SEFT`;
+4. extracting the appended video plays in `ffprobe` / any player.
 
-```
-MVIMG_YYYYMMDD_HHMMSS.jpg
-```
+`docs/format-notes.md` documents the byte layout used by the parsers.
 
-时间取自 EXIF `DateTimeOriginal`，同秒重复的加 `_1`、`_2`。
+## Compatibility
 
-## English
+| Target | `mux_v2_motionphoto2.py` | `mpj.py` |
+|---|---|---|
+| Google Photos | works | may not play |
+| vivo gallery | inconsistent | inconsistent |
+| Immich / spec readers | works | works |
 
-vivo/iQOO store live photos as a same-stem `JPG + MP4` pair, linked only by a
-private `com.android.camera.livephoto` id inside a trailing JSON blob. This
-repo contains scripts that merge such pairs into single-file Motion Photos that
-Google Photos actually plays:
+Motion Photo support differs between OS versions and gallery apps; the
+MotionPhoto2-style container is the most portable choice for Google Photos.
 
-- `mux_v2_motionphoto2.py` — recommended; reproduces PetrVys/MotionPhoto2's
-  output (Google XMP + Samsung `SEFH`/mpv3 trailer) and strips vivo's
-  `cameralbum` uuid box first.
-- `mpj.py` — self-contained, plain Google container XMP.
-- `mpj_single.py` — cleans already-muxed files contaminated by vivo.
+## Limitations
 
-## 致谢
+* no re-encoding: clips keep their original codec/colour range (full-range
+  `yuvj420p` may look black in some desktop players);
+* Ultra HDR gain maps are preserved bit-exactly but Google Photos' HDR handling
+  for JPEG motion photos is limited by the platform;
+* pairing relies on vivo's private id; pairs edited by third-party apps can lose
+  it and are skipped unless the fallback matches;
+* no iCloud/Apple Live Photo support — see MotionPhoto2 and live-photo-box.
 
-- [PetrVys/MotionPhoto2](https://github.com/PetrVys/MotionPhoto2) — Google/Samsung 兼容的 mux 结构与实现
-- [duruonanni/motion-photo-bridge](https://github.com/duruonanni/motion-photo-bridge) — vivo 双文件配对思路
-- [Android Motion Photo 规范](https://developer.android.com/media/platform/motion-photo-format)
-- [LengxiQwQ/live-photo-box](https://github.com/LengxiQwQ/live-photo-box) — 多品牌协议参考
+## Credits
 
-## 许可
+* [PetrVys/MotionPhoto2](https://github.com/PetrVys/MotionPhoto2) — container and
+  trailer layout used by `mux_v2_motionphoto2.py`
+* [duruonanni/motion-photo-bridge](https://github.com/duruonanni/motion-photo-bridge)
+  — pairing approach for vivo dual-file live photos
+* [Android Motion Photo format](https://developer.android.com/media/platform/motion-photo-format)
+* [LengxiQwQ/live-photo-box](https://github.com/LengxiQwQ/live-photo-box) —
+  reference for vendor protocols
+
+## License
 
 MIT
