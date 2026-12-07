@@ -148,4 +148,4 @@ MotionPhoto2-style container is the most portable choice for Google Photos.
 
 ## License
 
-MIT
+GPL-3.0

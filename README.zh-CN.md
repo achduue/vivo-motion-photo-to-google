@@ -124,4 +124,4 @@ python3 mpj_single.py /path/to/dir ./out --list files.txt
 
 ## 许可
 
-MIT
+GPL-3.0
